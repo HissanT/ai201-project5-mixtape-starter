@@ -226,3 +226,94 @@ Result:
 ```text
 5 passed
 ```
+
+### Issue #3: The Same Song Keeps Showing Up Twice In Search
+
+**How I reproduced it**
+
+Before changing the code, I looked at the state needed to trigger the issue: a matching song must have multiple rows in `song_tags`. I created an in-memory song named `Crown Heights Anthem` with three tags: `rap`, `hip-hop`, and `boom bap`.
+
+The existing search tests passed in this local environment:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\test_search.py -q -p no:cacheprovider
+```
+
+Result:
+
+```text
+5 passed
+```
+
+However, a lower-level check of the same join used by the service showed the duplicate source clearly:
+
+```text
+raw_join_row_count 3
+raw_join_titles ['Crown Heights Anthem', 'Crown Heights Anthem', 'Crown Heights Anthem']
+service_result_count 1
+service_titles ['Crown Heights Anthem']
+```
+
+That means the database join produced three rows for one song because the song had three tag rows. SQLAlchemy's ORM identity handling collapsed those rows locally when returning `Song` entities, which explains why the duplicate behavior can be inconsistent across query shapes or environments. The underlying query still allowed duplicate song rows.
+
+**How I found the root cause**
+
+I traced the feature from `routes/songs.py` to `services/search_service.py`. The `GET /songs/search` route reads the `q` query parameter, calls `search_songs(query)`, then returns the result list and `len(results)` as the count.
+
+Inside `search_songs()`, the search only filters on `Song.title` and `Song.artist`, but the query also joins the `song_tags` association table:
+
+```python
+db.session.query(Song)
+    .outerjoin(song_tags, Song.id == song_tags.c.song_id)
+```
+
+That join was the moment that made the cause specific rather than just suspicious. A many-to-many join produces one row per matching association row. A song with three tags therefore appears three times at the SQL row level even though the search is not actually filtering by tags.
+
+I used AI after finding this line to compare the structural difference between the raw SQL rows and the ORM results. That helped confirm that the bug source was the unnecessary many-to-many join, while the local ORM result collapsing explained why the visible duplicate did not reproduce in every test run.
+
+**The root cause**
+
+`search_songs()` joined `Song` to `song_tags` even though the search condition only matched `Song.title` or `Song.artist`. Because `song_tags` has one row per song/tag pair, songs with multiple tags produced multiple joined rows for the same song.
+
+The problem was not in `Song.to_dict()` or the route response formatting. The duplicate rows were introduced before serialization, at the database query level. The route simply returned however many results the service gave it.
+
+**Your fix and side-effect check**
+
+The fix was a one-line change in `services/search_service.py`: keep the existing query shape but make the song result set distinct.
+
+```python
+.distinct()
+```
+
+This is a targeted fix because it directly prevents duplicate `Song` rows from being returned by the joined query without changing the route, serialization, or tag-loading behavior.
+
+After the change, I verified the search edge cases:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\test_search.py -q -p no:cacheprovider
+```
+
+Result:
+
+```text
+5 passed
+```
+
+I also ran a direct service and route check with songs that had zero tags, one tag, and three tags:
+
+```text
+no_tag 1 ['Midnight Drive']
+one_tag 1 ['Block Party']
+multi_tag 1 ['Crown Heights Anthem']
+artist 1 ['Crown Heights Anthem']
+no_match 0 []
+route_status 200
+route_count 1
+```
+
+That confirms title search, artist search, no-match search, and songs with zero, one, or multiple tags all still behave correctly. I also reran the previous streak tests and a feed boundary check to make sure earlier fixes were not disturbed:
+
+```text
+tests/test_streaks.py: 5 passed
+listening_now_users ['recent_29']
+```
