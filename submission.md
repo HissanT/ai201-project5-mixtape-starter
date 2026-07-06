@@ -1,0 +1,148 @@
+# Mixtape Codebase Map
+
+## Main Files
+
+`app.py` is the Flask application factory. It creates the Flask app, configures SQLAlchemy, initializes the shared `db` object, registers the route blueprints, and creates database tables inside the app context. The four registered URL areas are `/songs`, `/playlists`, `/users`, and `/feed`.
+
+`models.py` defines the database schema with SQLAlchemy. The main models are `User`, `Song`, `ListeningEvent`, `Rating`, `Playlist`, `Tag`, and `Notification`. It also defines three association tables:
+
+- `friendships`: a self-referential many-to-many table connecting users to friends.
+- `song_tags`: a many-to-many table connecting songs to tags.
+- `playlist_entries`: a playlist/song join table that also stores `position`, `added_by`, and `added_at`, so playlist order and attribution are explicit data.
+
+`routes/songs.py` handles song-facing endpoints. It parses request data for search, song lookup, rating, and listening events, then delegates to `search_service`, `notification_service`, or `streak_service`.
+
+`routes/playlists.py` handles playlist creation, playlist metadata lookup, playlist song retrieval, and adding a song to a playlist. It delegates playlist reads/creation to `playlist_service` and playlist-add side effects to `notification_service`.
+
+`routes/users.py` handles user profile lookup, streak lookup, notification retrieval, and marking notifications as read. It directly reads users for profile data but delegates streaks and notifications to service functions.
+
+`routes/feed.py` handles social feed endpoints. It exposes a "listening now" feed and a general activity feed, both powered by `feed_service`.
+
+`services/streak_service.py` owns listening streak logic. `record_listening_event()` creates a `ListeningEvent`, calls `update_listening_streak()`, and commits both changes together. `update_listening_streak()` compares the current date to `User.last_listened_at` to decide whether to start, increment, preserve, or reset the streak.
+
+`services/feed_service.py` owns friend listening feeds. `get_friends_listening_now()` finds the current user's friends, queries recent `ListeningEvent` rows, sorts by newest first, and keeps only the newest listen per friend. `get_activity_feed()` returns the most recent listening events from friends without the same recency filter.
+
+`services/search_service.py` owns song search and song detail lookup. `search_songs()` queries `Song` records where the title or artist matches the search string and serializes each result with its tags. `get_song()` fetches one song by ID or raises a `ValueError`.
+
+`services/notification_service.py` owns notification creation plus interactions that may notify song owners. `add_to_playlist()` validates the playlist, song, and user, adds the song to the playlist if needed, and creates a notification for the original sharer when someone else adds their song. `rate_song()` creates or updates a `Rating`. The module also provides notification list and read-state helpers.
+
+`services/playlist_service.py` owns playlist creation and lookup. `create_playlist()` validates the creating user and inserts a `Playlist`. `get_playlist_songs()` joins `Song` through `playlist_entries`, orders by `playlist_entries.position`, and returns serialized songs. `get_playlist()` returns playlist metadata, and `get_user_playlists()` lists playlists created by a user.
+
+`seed_data.py` builds a realistic local database with users, bidirectional friendships, tagged songs, listening events, playlists, playlist entries, ratings/notifications, and existing streak state. It is useful for manual app exploration.
+
+`tests/` contains focused service-level tests. `test_streaks.py` checks streak transitions by date, `test_search.py` checks search results with songs that have zero, one, or multiple tags, and `test_playlists.py` checks ordered playlist retrieval.
+
+## Data Flow: Adding A Song To A Playlist
+
+The user-facing flow starts at `POST /playlists/<playlist_id>/songs` in `routes/playlists.py`.
+
+1. The route reads JSON request data and requires `song_id` and `added_by`.
+2. The route calls `notification_service.add_to_playlist(playlist_id, song_id, added_by)`.
+3. `add_to_playlist()` loads the `Song`, the adding `User`, and the `Playlist` from the database.
+4. If the song is not already in `playlist.songs`, the service appends it and commits the playlist change.
+5. If the adding user is not the original sharer of the song, the service calls `create_notification()`.
+6. `create_notification()` inserts a `Notification` row for `song.shared_by` with type `song_added_to_playlist` and a message naming the adder, song, and playlist.
+7. The route returns `{"message": "Song added to playlist"}` with HTTP 201.
+
+The important connection is that the playlist action and the notification side effect both live in the service layer. The route only validates basic request shape and formats the response.
+
+## Data Flow: Recording A Listen And Updating A Streak
+
+Another important flow starts at `POST /songs/<song_id>/listen` in `routes/songs.py`.
+
+1. The route reads `user_id` from JSON and calls `streak_service.record_listening_event(user_id, song_id)`.
+2. `record_listening_event()` loads the `User`; if the user does not exist, it raises `ValueError`.
+3. It creates a `ListeningEvent` with the current UTC time.
+4. It calls `update_listening_streak(user, now)`.
+5. `update_listening_streak()` compares `now.date()` to `user.last_listened_at.date()`.
+6. Depending on the day difference, it starts the streak, leaves it unchanged for another listen on the same day, increments it for a consecutive day, or resets it after a skipped day.
+7. `record_listening_event()` commits the new listening event and the updated user streak together, then returns the event to the route.
+
+This means listening history and streak state are coupled: the listen endpoint both records an event and mutates the user's current streak fields.
+
+## Organization Patterns
+
+The app follows a route/service/model split. Routes parse request inputs, call one service function, catch `ValueError`, and return JSON responses. Services contain the business rules and database writes. Models define storage and serialization through `to_dict()` methods.
+
+Most service functions return either SQLAlchemy model instances when the route needs to call `to_dict()` itself, or already-serialized dictionaries/lists when the function is a read helper. For example, `rate_song()` returns a `Rating` model, while `search_songs()` and `get_playlist_songs()` return lists of dictionaries.
+
+The project uses `ValueError` as the main service-layer error signal for missing records or invalid inputs. Routes translate those exceptions into HTTP 400 or 404 responses.
+
+The app stores timestamps in UTC using `datetime.now(timezone.utc)` defaults. Several features depend on date and time comparisons, especially streak updates and listening-now feed filtering.
+
+The many-to-many relationships are not all simple join tables. `playlist_entries` has extra fields, so playlist behavior depends on the association table directly when order or attribution matters.
+
+The tests are written against service functions rather than HTTP endpoints. That matches the app's organization because most behavior lives in `services/`, while routes are thin wrappers.
+
+## Root Cause Analysis
+
+### Issue #1: My Listening Streak Keeps Resetting
+
+**How I reproduced it**
+
+Before changing the code, I reproduced the issue with the Sunday-specific streak test:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\test_streaks.py::test_streak_increments_on_sunday -q
+```
+
+The test sets up a user, calls `update_listening_streak()` with Saturday, June 15, 2024, then calls it again with Sunday, June 16, 2024. That is a consecutive calendar-day listen, so the expected streak is `2`. The actual value was `1`, which confirmed that the streak was resetting instead of incrementing when the second listen happened on Sunday.
+
+**How I found the root cause**
+
+I traced the feature from the route down to the service. `POST /songs/<song_id>/listen` is handled in `routes/songs.py`, where the `listen()` route reads `user_id` from the request and calls `record_listening_event(user_id, song_id)`. That led to `services/streak_service.py`, where `record_listening_event()` creates a `ListeningEvent` and then calls `update_listening_streak(user, now)`.
+
+Inside `update_listening_streak()`, the important branch compares `today` to `user.last_listened_at`. The specific line that made the cause clear was the consecutive-day condition:
+
+```python
+elif days_since_last == 1 and today.weekday() != 6:
+```
+
+I used AI to help explain the edge case after locating that condition myself: Python's `datetime.weekday()` returns `6` for Sunday. That matched the failing test exactly because the test's second date is a Sunday.
+
+**The root cause**
+
+The streak logic correctly computed `days_since_last == 1` for a Saturday-to-Sunday listen, but then added an extra condition that blocked Sundays from incrementing:
+
+```python
+today.weekday() != 6
+```
+
+Because Sunday is `6`, a valid consecutive-day listen on Sunday skipped the increment branch and fell into the `else` branch, which reset the streak to `1`. The app's stated rule is based on consecutive calendar days, not weekdays, so Sunday should be treated the same as any other consecutive day.
+
+**Your fix and side-effect check**
+
+The fix was to remove the Sunday-specific exclusion and let every one-day gap increment the streak:
+
+```python
+elif days_since_last == 1:
+    user.listening_streak += 1
+```
+
+This fixes the root cause because the condition now matches the actual business rule: if the current listen is exactly one calendar day after the previous listen, increment the streak.
+
+After the change, I checked the related boundary behavior in `tests/test_streaks.py`:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\test_streaks.py -q -p no:cacheprovider
+```
+
+Result:
+
+```text
+5 passed
+```
+
+I also ran the specific boundary cases together: Sunday increment, normal weekday increment, skipped-day reset, and same-day no double count.
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\test_streaks.py::test_streak_increments_on_sunday tests\test_streaks.py::test_streak_increments_on_consecutive_day tests\test_streaks.py::test_streak_resets_after_skipped_day tests\test_streaks.py::test_streak_does_not_double_count_same_day -q -p no:cacheprovider
+```
+
+Result:
+
+```text
+4 passed
+```
+
+That side-effect check confirms the fix works on both sides of the boundary: Saturday-to-Sunday now increments, same-day listens still do not double count, and skipped days still reset.
