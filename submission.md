@@ -1,5 +1,23 @@
 # Mixtape Codebase Map
 
+## AI Usage
+
+I used AI tools in three main ways during this project: codebase orientation, targeted explanation of suspicious code, and verification planning. I did not rely on AI to guess fixes without reading the relevant files first. The workflow was to trace from route to service, identify the suspicious function or condition, ask AI to explain the edge case or compare similar code paths, and then verify the diagnosis by running tests or small controlled scripts.
+
+For codebase orientation, I used AI to summarize the main responsibilities of `app.py`, `models.py`, the `routes/` files, and the `services/` files. That helped me build the initial map of the app: routes parse requests and format responses, services contain the business rules, and models define the database entities and `to_dict()` serialization. I still verified that map by reading the actual files and tracing real endpoints like `POST /songs/<song_id>/listen`, `GET /feed/<user_id>/listening-now`, and `GET /playlists/<playlist_id>/songs`.
+
+For Issue #1, I used AI after finding the suspicious condition in `update_listening_streak()`. I asked about the edge case around Python weekday values, then verified directly that `datetime.weekday()` returns `6` for Sunday and that the test case was Saturday, June 15, 2024 into Sunday, June 16, 2024. The AI explanation was useful, but the proof came from the failing test and the exact condition in the code.
+
+For Issue #2, I used AI to sanity-check the difference between a 24-hour sliding window and a "listening now" window. The important verification was manual: I created a friend listening event from July 5, 2026 while the current date was July 6, 2026, and confirmed it still appeared before the fix. After narrowing the threshold, I verified both sides of the 30-minute boundary with controlled timestamps.
+
+For Issue #3, AI was incomplete at first because the normal service-level pytest did not fail in this environment. I had to verify the query at a lower level and found that the raw SQL join produced three rows for a song with three tags, while SQLAlchemy's ORM identity handling collapsed those rows when returning `Song` objects locally. AI helped explain that difference, but the useful diagnosis came from comparing the raw join output to the service result.
+
+For Issue #4, I used AI to compare two similar code paths in `notification_service.py`: `add_to_playlist()` and `rate_song()`. That comparison made the missing notification branch obvious. I then verified it myself by creating a sharer, a rater, and a song, calling `rate_song()`, and checking that no `Notification` row existed before the fix.
+
+For Issue #5, I used AI only to confirm the Python slice behavior after I had already found `songs[:-1]` in `get_playlist_songs()`. The diagnosis was straightforward from reading the return line, but I still verified it with the existing playlist tests and additional checks for empty, one-song, and five-song playlists.
+
+The main place where AI could have been misleading was Issue #3: looking only at the passing pytest result would suggest there was no bug. I had to inspect the SQL row shape myself to understand why the duplicate behavior was described as inconsistent and why a targeted `.distinct()` fix still addressed the root cause.
+
 ## Main Files
 
 `app.py` is the Flask application factory. It creates the Flask app, configures SQLAlchemy, initializes the shared `db` object, registers the route blueprints, and creates database tables inside the app context. The four registered URL areas are `/songs`, `/playlists`, `/users`, and `/feed`.
