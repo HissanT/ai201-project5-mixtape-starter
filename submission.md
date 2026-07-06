@@ -317,3 +317,89 @@ That confirms title search, artist search, no-match search, and songs with zero,
 tests/test_streaks.py: 5 passed
 listening_now_users ['recent_29']
 ```
+
+### Issue #4: I Got Notified When A Friend Added My Song To A Playlist But Not When They Rated It
+
+**How I reproduced it**
+
+Before changing the code, I reproduced the issue with a controlled in-memory database. I created a user who shared a song, a second user who rated that song, and then called `rate_song(rater.id, song.id, 5)`.
+
+The rating was saved, but the song sharer had no notifications:
+
+```text
+rating_score 5
+notifications_for_sharer 0
+notification_types []
+```
+
+That confirmed the reported behavior: the rating action succeeded, but the original sharer was not notified.
+
+**How I found the root cause**
+
+I traced the feature from the route to the service. `POST /songs/<song_id>/rate` is handled in `routes/songs.py`, where the `rate()` route reads `user_id` and `score`, then calls `notification_service.rate_song(user_id, song_id, int(score))`.
+
+That led to `services/notification_service.py`. I compared the two friend-interaction paths in the same file:
+
+- `add_to_playlist()` validates the song, user, and playlist, adds the song, then calls `create_notification()` when the adder is not the original sharer.
+- `rate_song()` validates the score, song, and rater, creates or updates the `Rating`, commits it, and returns without calling `create_notification()`.
+
+The moment that made the cause specific was the structural difference between these two blocks. Playlist additions had an explicit notification branch:
+
+```python
+if song.shared_by != added_by_user_id:
+    create_notification(...)
+```
+
+The rating path had no equivalent branch after the rating was saved.
+
+I used AI after finding both code paths to compare their structure. That helped confirm the issue was not in notification retrieval or route response formatting; the rating path simply never created a `Notification` row.
+
+**The root cause**
+
+`rate_song()` saved the `Rating` but did not create a notification for the song's original sharer. The `Notification` model and `create_notification()` helper already existed, and `add_to_playlist()` already used that helper for the same kind of "someone else interacted with your song" behavior. The missing step was specific to the rating workflow.
+
+Because no `Notification` row was inserted, `get_notifications(user_id)` had nothing to return for the sharer. The issue was not that notifications were filtered out or marked read; the row was never created.
+
+**Your fix and side-effect check**
+
+The fix was a small addition in `services/notification_service.py`: after a successful rating commit, create a `song_rated` notification when the rater is not the song's original sharer.
+
+```python
+if song.shared_by != user_id:
+    create_notification(
+        user_id=song.shared_by,
+        notification_type="song_rated",
+        body=f"{rater.username} rated your song '{song.title}' {score}/5.",
+    )
+```
+
+This fixes the root cause because every successful rating action now creates the missing notification row for the song owner, while self-ratings are ignored so users do not notify themselves.
+
+I verified the main behavior and edge cases:
+
+```text
+after_friend_rating 1 ['song_rated']
+after_self_rating 1 ['song_rated']
+after_update 2 ["rater rated your song 'Rated Song' 3/5.", "rater rated your song 'Rated Song' 5/5."]
+invalid_score_error Score must be between 1 and 5
+after_invalid 2
+```
+
+Those checks confirm that a friend's rating creates a notification, rating your own song does not create an extra notification, updating an existing rating still counts as a successful rating action, and an invalid score does not create a notification.
+
+I also verified the HTTP route path:
+
+```text
+rate_status 201
+rate_score 5
+notifications_status 200
+notifications_count 1
+notification_types ['song_rated']
+```
+
+Finally, I reran the existing fixed test suites and the feed boundary check to make sure earlier fixes were not disturbed:
+
+```text
+tests/test_streaks.py + tests/test_search.py: 10 passed
+listening_now_users ['recent_29']
+```
