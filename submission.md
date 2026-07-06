@@ -403,3 +403,97 @@ Finally, I reran the existing fixed test suites and the feed boundary check to m
 tests/test_streaks.py + tests/test_search.py: 10 passed
 listening_now_users ['recent_29']
 ```
+
+### Issue #5: The Last Song In A Playlist Never Shows Up
+
+**How I reproduced it**
+
+Before changing the code, I reproduced the issue with the existing playlist tests:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\test_playlists.py::test_playlist_returns_all_songs tests\test_playlists.py::test_playlist_returns_songs_in_order -q -p no:cacheprovider
+```
+
+Both tests failed. A playlist seeded with five songs returned only four, and the ordered title list stopped at `Track 4` instead of including `Track 5`.
+
+I also reproduced it directly with a controlled in-memory playlist:
+
+```text
+returned_count 4
+returned_titles ['Track 1', 'Track 2', 'Track 3', 'Track 4']
+```
+
+That confirmed the visible symptom: the playlist query path was dropping the final song from a non-empty playlist.
+
+**How I found the root cause**
+
+I traced the feature from the route to the service. `GET /playlists/<playlist_id>/songs` is handled in `routes/playlists.py`, where `get_songs()` calls `get_playlist_songs(playlist_id)` and returns the serialized songs plus `len(songs)`.
+
+That led to `services/playlist_service.py`. The query inside `get_playlist_songs()` was correctly joining `Song` through `playlist_entries`, filtering by `playlist_id`, and ordering by `playlist_entries.position`:
+
+```python
+.join(playlist_entries, Song.id == playlist_entries.c.song_id)
+.filter(playlist_entries.c.playlist_id == playlist_id)
+.order_by(asc(playlist_entries.c.position))
+```
+
+The specific root cause became clear at the return statement:
+
+```python
+return [song.to_dict() for song in songs[:-1]]
+```
+
+I used AI after locating that return statement to sanity-check the Python slice behavior. `songs[:-1]` returns every item except the final one, so the query could be correct and the response would still omit the last song.
+
+**The root cause**
+
+`get_playlist_songs()` fetched the ordered playlist songs correctly, but it serialized `songs[:-1]` instead of `songs`. In Python, `list[:-1]` intentionally excludes the last element.
+
+That meant every non-empty playlist lost its final song during serialization. The database query, route, and ordering logic were not the problem; the final item was removed by the slice immediately before returning the result.
+
+**Your fix and side-effect check**
+
+The fix was a one-line change in `services/playlist_service.py`:
+
+```python
+return [song.to_dict() for song in songs]
+```
+
+This fixes the root cause because the service now serializes the full query result while preserving the existing ordering from `playlist_entries.position`.
+
+After the change, I ran the playlist tests:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\test_playlists.py -q -p no:cacheprovider
+```
+
+Result:
+
+```text
+3 passed
+```
+
+I also ran the full existing test suite:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests -q -p no:cacheprovider
+```
+
+Result:
+
+```text
+13 passed
+```
+
+For boundary checks, I verified empty, one-song, and five-song playlists through both the service and the HTTP route:
+
+```text
+empty 0 []
+one 1 ['Only Track']
+five 5 ['Track 1', 'Track 2', 'Track 3', 'Track 4', 'Track 5']
+route_status 200
+route_count 5
+route_titles ['Track 1', 'Track 2', 'Track 3', 'Track 4', 'Track 5']
+```
+
+That confirms empty playlists still return an empty list, one-song playlists no longer get sliced to empty, multi-song playlists include the final song, and route response counts match the returned song list.
