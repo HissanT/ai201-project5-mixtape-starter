@@ -146,3 +146,83 @@ Result:
 ```
 
 That side-effect check confirms the fix works on both sides of the boundary: Saturday-to-Sunday now increments, same-day listens still do not double count, and skipped days still reset.
+
+### Issue #2: Friends Listening Now Shows People From Yesterday
+
+**How I reproduced it**
+
+Before changing the code, I reproduced the issue with a controlled in-memory database. I created a current user, one friend, a song, and a `ListeningEvent` for that friend from 23 hours ago. Since the current date was July 6, 2026 and the event date was July 5, 2026, that listen was from yesterday and should not have appeared in "Friends Listening Now."
+
+The reproduction script called `get_friends_listening_now(me.id)` directly. The output showed the friend in the listening-now result:
+
+```text
+event_date 2026-07-05
+today 2026-07-06
+listening_now_count 1
+listening_now_users ['friend']
+activity_count 1
+```
+
+That confirmed the bug: a friend whose latest listen happened yesterday was still being shown as currently listening.
+
+**How I found the root cause**
+
+I traced the feature from the route to the service. `GET /feed/<user_id>/listening-now` is handled in `routes/feed.py`, where the `listening_now()` route calls `get_friends_listening_now(user_id)`. That led to `services/feed_service.py`.
+
+In `get_friends_listening_now()`, the function builds a cutoff time and queries `ListeningEvent` rows where `ListeningEvent.listened_at >= cutoff`. The specific values that made the root cause clear were:
+
+```python
+RECENT_THRESHOLD = timedelta(hours=24)
+cutoff = datetime.now(timezone.utc) - RECENT_THRESHOLD
+```
+
+I used AI to sanity-check the edge case after reading the function: a 24-hour sliding window is not the same as "listening now." If it is noon today, a listen from 1:00 PM yesterday is still inside the 24-hour window even though it happened yesterday.
+
+**The root cause**
+
+The "Friends Listening Now" service used a 24-hour recency window:
+
+```python
+RECENT_THRESHOLD = timedelta(hours=24)
+```
+
+Because the query includes every friend listen at or after `now - 24 hours`, yesterday's listening events can still qualify. The issue was not in the route or the friend filtering; the route called the correct service, and the service correctly limited results to friends. The specific problem was that the threshold was too broad for a "listening now" feature.
+
+The seed data also points to the intended behavior: recent events within the past 30 minutes are described as the ones that should appear in "listening now," while older events should not.
+
+**Your fix and side-effect check**
+
+The fix was a one-line change in `services/feed_service.py`, narrowing the threshold from 24 hours to 30 minutes:
+
+```python
+RECENT_THRESHOLD = timedelta(minutes=30)
+```
+
+This fixes the root cause because `get_friends_listening_now()` still uses the same cutoff query, but the cutoff now represents a current listening window instead of a full day.
+
+After the change, I verified both sides of the boundary with a controlled fixed clock:
+
+- A friend who listened 29 minutes ago appeared.
+- A friend who listened exactly 30 minutes ago appeared because the query uses `>= cutoff`.
+- A friend who listened 31 minutes ago did not appear.
+- A friend who listened 23 hours ago yesterday did not appear.
+- The general activity feed still included the older events, because `get_activity_feed()` is intentionally not filtered by the listening-now threshold.
+
+The verification output was:
+
+```text
+listening_now_users ['recent_29', 'boundary_30']
+activity_users ['recent_29', 'boundary_30', 'old_31', 'yesterday_23h']
+```
+
+I also reran the streak tests to make sure the previous fix was still intact:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\test_streaks.py -q -p no:cacheprovider
+```
+
+Result:
+
+```text
+5 passed
+```
